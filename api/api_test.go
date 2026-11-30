@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"image"
 	"image/jpeg"
+	"image/png"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1069,8 +1072,8 @@ func TestEditFailuresAreReportedAndLogged(t *testing.T) {
 	}
 }
 
-// A cover over the 6000 px tag-edit limit that arrived inside a file still
-// gets thumbnails; the original is served as stored.
+// A large cover that arrived inside a file gets thumbnails; the original is
+// served as stored.
 func TestLargeCoverThumbnails(t *testing.T) {
 	e := setup(t)
 	img := image.NewYCbCr(image.Rect(0, 0, 6500, 6500), image.YCbCrSubsampleRatio420)
@@ -1131,5 +1134,153 @@ func TestLargeCoverThumbnails(t *testing.T) {
 	}
 	if b, res := get("original"); res.StatusCode != 200 || !bytes.Equal(b, pic) {
 		t.Fatalf("original: %d, %d bytes, want the %d stored", res.StatusCode, len(b), len(pic))
+	}
+}
+
+// jpegHeader is the start of a JPEG declaring w×h px in comps 4:4:4
+// components, with no pixels: enough for the edit's checks. sof is 0xC0 for
+// baseline, 0xC2 for progressive.
+func jpegHeader(sof byte, w, h, comps int) []byte {
+	b := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0}
+	b = append(b, 0xFF, sof, 0, byte(8+3*comps), 8, byte(h>>8), byte(h), byte(w>>8), byte(w), byte(comps))
+	for c := range comps {
+		b = append(b, byte(c+1), 0x11, 0)
+	}
+	return append(b, 0xFF, 0xD9)
+}
+
+func artID(pic []byte) string {
+	sum := sha256.Sum256(pic)
+	return hex.EncodeToString(sum[:16])
+}
+
+// Full-quality covers: kept byte for byte with the ID a client can compute,
+// thumbnailed, and refused with a code that says why when they can't be.
+func TestCoverLimits(t *testing.T) {
+	e := setup(t)
+	var logs syncBuffer
+	defer func(old *slog.Logger) { slog.SetDefault(old) }(slog.Default())
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	tracks := e.tracks(e.alice)
+	id := func(rel string) string { return tracks[rel]["id"].(string) }
+
+	var small bytes.Buffer
+	img := image.NewYCbCr(image.Rect(0, 0, 1600, 1200), image.YCbCrSubsampleRatio444)
+	for i := range img.Y {
+		img.Y[i] = uint8(i)
+	}
+	jpeg.Encode(&small, img, &jpeg.Options{Quality: 100})
+	// About 20 MiB: a real JPEG, then bytes after its end, which decoders skip.
+	big := append(bytes.Clone(small.Bytes()), make([]byte, 20<<20-small.Len())...)
+	var pngBuf bytes.Buffer
+	png.Encode(&pngBuf, image.NewGray(image.Rect(0, 0, 400, 300)))
+	pngPic := pngBuf.Bytes()
+
+	get := func(art, size string) ([]byte, *http.Response) {
+		res := e.do(e.alice, "GET", "/v2/art/"+art+"?size="+size, nil, nil)
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return b, res
+	}
+	stored := func(tr map[string]any, pic []byte) {
+		t.Helper()
+		want := artID(pic)
+		if tr["artworkID"] != want {
+			t.Fatalf("%s: artworkID %v, want %s", tr["relativePath"], tr["artworkID"], want)
+		}
+		if b, res := get(want, "original"); res.StatusCode != 200 || !bytes.Equal(b, pic) {
+			t.Fatalf("original: %d, %d bytes, want the %d sent", res.StatusCode, len(b), len(pic))
+		}
+		for _, size := range []string{"1000", "300"} {
+			if b, res := get(want, size); res.StatusCode != 200 || res.Header.Get("Content-Type") != "image/jpeg" || len(b) == 0 {
+				t.Fatalf("size %s: %d %s", size, res.StatusCode, res.Header.Get("Content-Type"))
+			}
+		}
+	}
+
+	// A ~20 MiB JPEG, single and batch; a PNG.
+	res := e.json(e.alice, "PATCH", "/v2/tracks/"+id("aac.m4a"), map[string]any{"artwork": big}, 200)
+	stored(res["track"].(map[string]any), big)
+	res = e.json(e.alice, "PATCH", "/v2/tracks", map[string]any{"ids": []string{id("aac.m4a"), id("alac.m4a")},
+		"edit": map[string]any{"artwork": pngPic}}, 200)
+	for _, tr := range res["tracks"].([]any) {
+		stored(tr.(map[string]any), pngPic)
+	}
+	res = e.json(e.alice, "PATCH", "/v2/tracks", map[string]any{"ids": []string{id("alac.m4a")},
+		"edit": map[string]any{"artwork": big}}, 200)
+	stored(res["tracks"].([]any)[0].(map[string]any), big)
+
+	// A FLAC file can't hold a picture over 16 MiB: refused, its cover kept.
+	flac := id("cur-single.flac")
+	e.json(e.alice, "PATCH", "/v2/tracks/"+flac, map[string]any{"artwork": pngPic}, 200)
+	if res := e.json(e.alice, "PATCH", "/v2/tracks/"+flac, map[string]any{"artwork": big}, 413); errCode(res) != "sizeExceeded" {
+		t.Fatalf("FLAC over 16 MiB: %v", res)
+	}
+	res = e.json(e.alice, "PATCH", "/v2/tracks", map[string]any{"ids": []string{flac, id("aac.m4a")},
+		"edit": map[string]any{"artwork": big}}, 200)
+	if f := res["failed"].([]any); len(f) != 1 || f[0].(map[string]any)["id"] != flac || f[0].(map[string]any)["code"] != "sizeExceeded" {
+		t.Fatalf("batch with a FLAC over 16 MiB: %v", res["failed"])
+	}
+	if got := e.get(e.alice, "/v2/tracks/"+flac, 200)["artworkID"]; got != artID(pngPic) {
+		t.Fatalf("the FLAC's cover changed to %v", got)
+	}
+	fit := append(bytes.Clone(small.Bytes()), make([]byte, 16777173-small.Len())...)
+	res = e.json(e.alice, "PATCH", "/v2/tracks/"+flac, map[string]any{"artwork": fit}, 200)
+	stored(res["track"].(map[string]any), fit)
+
+	// Refusals, each with its code.
+	refused := func(name string, edit map[string]any, status int, code string) {
+		t.Helper()
+		if res := e.json(e.alice, "PATCH", "/v2/tracks/"+id("aac.m4a"), edit, status); errCode(res) != code {
+			t.Fatalf("%s: %v, want %s", name, res, code)
+		}
+	}
+	over := append(bytes.Clone(small.Bytes()), make([]byte, maxArtwork+1-small.Len())...)
+	refused("over maxArtwork", map[string]any{"artwork": over}, 413, "sizeExceeded")
+	refused("body over editLimit", map[string]any{"lyrics": strings.Repeat("a", int(editLimit))}, 413, "sizeExceeded")
+	refused("over 12000 px", map[string]any{"artwork": jpegHeader(0xC0, 12001, 100, 3)}, 413, "sizeExceeded")
+	refused("too costly to decode", map[string]any{"artwork": jpegHeader(0xC2, 11000, 11000, 3)}, 413, "sizeExceeded")
+	refused("not an image", map[string]any{"artwork": []byte("hello")}, 400, "unsupportedFormat")
+	if l := logs.String(); !strings.Contains(l, "12001×100 px") || !strings.Contains(l, "MiB to decode") {
+		t.Fatalf("refusals not logged with why:\n%s", l)
+	}
+
+	// Malformed JSON: badRequest, logged with the parse error.
+	r := e.do(e.alice, "PATCH", "/v2/tracks/"+id("aac.m4a"), strings.NewReader(`{"lyrics": la}`), nil)
+	r.Body.Close()
+	if r.StatusCode != 400 || !strings.Contains(logs.String(), "invalid character 'l'") {
+		t.Fatalf("malformed JSON: %d\n%s", r.StatusCode, logs.String())
+	}
+
+	// A body the client stops sending: logged as such, not as a failure.
+	before := strings.Count(logs.String(), "status=400")
+	conn, err := net.Dial("tcp", strings.TrimPrefix(e.url, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintf(conn, "PATCH /v2/tracks/%s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: 100000\r\n\r\n{\"lyrics\": \"%s",
+		id("aac.m4a"), e.alice, strings.Repeat("a", 5000))
+	conn.Close()
+	for deadline := time.Now().Add(10 * time.Second); !strings.Contains(logs.String(), "client closed request"); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("a cut-off body wasn't logged:\n%s", logs.String())
+		}
+	}
+	if l := logs.String(); !strings.Contains(l, "unexpected EOF") || strings.Count(l, "status=400") != before {
+		t.Fatalf("a cut-off body logged wrongly:\n%s", l)
+	}
+
+	// Playlist covers.
+	pid := meta.NewUUID().String()
+	pl := func(art []byte) map[string]any {
+		return map[string]any{"id": pid, "name": "Covers", "dateCreated": "2026-01-02T03:04:05.000Z", "entries": []any{}, "customArtwork": art}
+	}
+	cover := append(bytes.Clone(small.Bytes()), make([]byte, 10<<20)...)
+	e.json(e.alice, "PUT", "/v2/playlists/"+pid, pl(cover), 204)
+	if got := e.get(e.alice, "/v2/playlists/"+pid, 200)["customArtwork"]; got != base64.StdEncoding.EncodeToString(cover) {
+		t.Fatal("the playlist cover didn't come back as sent")
+	}
+	if res := e.json(e.alice, "PUT", "/v2/playlists/"+pid, pl(make([]byte, maxPlaylistArtwork+1)), 413); errCode(res) != "sizeExceeded" {
+		t.Fatalf("playlist cover over the cap: %v", res)
 	}
 }

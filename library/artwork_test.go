@@ -1,7 +1,11 @@
 package library
 
 import (
+	"bytes"
 	"crypto/rand"
+	"errors"
+	"image"
+	stdpng "image/png"
 	"os"
 	"path/filepath"
 	"testing"
@@ -115,5 +119,42 @@ func TestEditArtworkReadsBack(t *testing.T) {
 			}
 		}
 		checkInSync(t, l, r)
+	}
+}
+
+// jpegHeader is the start of a JPEG declaring w×h px in comps components
+// sampled 1×1 (4:4:4): enough for image.DecodeConfig and decodeCost, with no
+// pixels behind it. sof is 0xC0 for baseline, 0xC2 for progressive. The JFIF
+// segment lets DecodeConfig stop at the frame header.
+func jpegHeader(sof byte, w, h, comps int) []byte {
+	b := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0}
+	b = append(b, 0xFF, sof, 0, byte(8+3*comps), 8, byte(h>>8), byte(h), byte(w>>8), byte(w), byte(comps))
+	for c := range comps {
+		b = append(b, byte(c+1), 0x11, 0)
+	}
+	return append(b, 0xFF, 0xD9)
+}
+
+func TestCheckArtwork(t *testing.T) {
+	var png bytes.Buffer
+	stdpng.Encode(&png, image.NewNRGBA(image.Rect(0, 0, 4, 4)))
+	for _, c := range []struct {
+		name string
+		pic  []byte
+		want error
+	}{
+		{"baseline 4:4:4 JPEG at the full 12000 px", jpegHeader(0xC0, 12000, 12000, 3), nil},
+		{"PNG", png.Bytes(), nil},
+		{"one px too wide", jpegHeader(0xC0, 12001, 10, 3), ErrTooLarge},
+		{"one px too tall", jpegHeader(0xC0, 10, 12001, 3), ErrTooLarge},
+		{"progressive 4:4:4 too costly to decode", jpegHeader(0xC2, 11000, 11000, 3), ErrTooLarge},
+		{"progressive CMYK too costly to decode", jpegHeader(0xC2, 7000, 7000, 4), ErrTooLarge},
+		{"not an image", []byte("hello"), ErrUnsupported},
+		{"empty", nil, ErrUnsupported},
+	} {
+		err := CheckArtwork(c.pic)
+		if !errors.Is(err, c.want) || (c.want == nil) != (err == nil) {
+			t.Errorf("%s: %v, want %v", c.name, err, c.want)
+		}
 	}
 }

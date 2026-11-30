@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -484,6 +485,15 @@ func (l *Library) Edit(ids []meta.UUID, e taglib.Edit, separator string) (out []
 	if len(out) == 0 && len(failed) > 0 {
 		return nil, nil, failed[0].Err
 	}
+	if e.Artwork.V != nil && len(*e.Artwork.V) > 0 {
+		var arts []string
+		for _, t := range out {
+			if t.ArtworkID != nil && !slices.Contains(arts, *t.ArtworkID) {
+				arts = append(arts, *t.ArtworkID)
+			}
+		}
+		l.warmThumbs(arts)
+	}
 	return out, failed, nil
 }
 
@@ -516,6 +526,10 @@ func (l *Library) checkFile(r *Root, t Track) error {
 // on ENOENT, which would read as a missing track.
 func (l *Library) editFile(r *Root, t Track, e taglib.Edit, separator string) (err error) {
 	step := func(s string, err error) error { return editErr(t, s, err) }
+	if pic := e.Artwork.V; pic != nil && t.Format == meta.FLAC && len(*pic) > taglib.MaxFLACPicture(*pic) {
+		return fmt.Errorf("%w: edit %s: artwork is %d bytes; a FLAC file holds at most %d",
+			ErrTooLarge, t.RelativePath, len(*pic), taglib.MaxFLACPicture(*pic))
+	}
 	src, err := r.Open(t.RelativePath, unix.O_RDONLY, 0)
 	if err != nil {
 		return step("open", err)

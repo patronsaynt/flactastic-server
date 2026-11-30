@@ -4,6 +4,8 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -142,6 +144,11 @@ var (
 	errTranscode   = newErr(503, "transcodeUnavailable")
 	errStorage     = newErr(507, "insufficientStorage")
 	errInternal    = newErr(500, "internalFailure")
+
+	// errClientGone is a body the client stopped sending. It answers as
+	// badRequest, which the client never reads, and isn't logged as a
+	// failure (decode logs it).
+	errClientGone = newErr(400, "badRequest")
 )
 
 // fail answers err as its API error and logs it with its cause, which the
@@ -152,8 +159,10 @@ func fail(w http.ResponseWriter, r *http.Request, err error) {
 	if e.status >= 500 {
 		level = slog.LevelError
 	}
-	slog.Log(r.Context(), level, "request failed", "method", r.Method, "path", r.URL.Path,
-		"status", e.status, "code", e.code, "err", err)
+	if !errors.Is(err, errClientGone) {
+		slog.Log(r.Context(), level, "request failed", "method", r.Method, "path", r.URL.Path,
+			"status", e.status, "code", e.code, "err", err)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(e.status)
 	json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": e.code, "message": e.code}})
@@ -211,15 +220,47 @@ func noContent(w http.ResponseWriter) error {
 	return nil
 }
 
+// decode reads r's JSON body into v. A body over limit is sizeExceeded. A
+// body the client stopped sending (it timed out, or went away) is logged
+// here as "client closed request" and returned as errClientGone. Anything
+// else is badRequest carrying the parse error, which fail logs.
 func decode(w http.ResponseWriter, r *http.Request, limit int64, v any) error {
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit)).Decode(v); err != nil {
-		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
-			return errTooLarge
-		}
-		return errBadRequest
+	body := &countingReader{r: http.MaxBytesReader(w, r.Body, limit)}
+	err := json.NewDecoder(body).Decode(v)
+	if err == nil {
+		return nil
 	}
-	return nil
+	var tooBig *http.MaxBytesError
+	if errors.As(err, &tooBig) {
+		return fmt.Errorf("%w: the body is over %d bytes", errTooLarge, limit)
+	}
+	cause := body.err // how the body ended says the most
+	if cause == nil || cause == io.EOF {
+		cause = r.Context().Err()
+	}
+	if cause != nil {
+		slog.Info("client closed request", "method", r.Method, "path", r.URL.Path,
+			"read", body.n, "length", r.ContentLength, "err", cause)
+		return errClientGone
+	}
+	return fmt.Errorf("%w: %v (after %d bytes)", errBadRequest, err, body.n)
+}
+
+// countingReader counts what a body gave, and keeps how its last read ended:
+// io.EOF if the client sent all of it.
+type countingReader struct {
+	r   io.Reader
+	n   int64
+	err error
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	if err != nil {
+		c.err = err
+	}
+	return n, err
 }
 
 func pathUUID(r *http.Request) (meta.UUID, error) {

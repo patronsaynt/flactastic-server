@@ -1,10 +1,8 @@
 package library
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
-	"image"
 	"path"
 	"slices"
 	"strings"
@@ -81,13 +79,6 @@ func (l *Library) PatchPrefs(in Prefs) (Prefs, error) {
 		p.Clients[k] = v
 	}
 	return p.Filled(), l.SetDoc("prefs", KindPrefs, p)
-}
-
-// ValidImage reports whether data is a JPEG or PNG of a sane size.
-func ValidImage(data []byte) bool {
-	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
-	return err == nil && (format == "jpeg" || format == "png") && cfg.Width > 0 && cfg.Height > 0 &&
-		cfg.Width <= maxArtPixels && cfg.Height <= maxArtPixels
 }
 
 // Detail is a track with the tag text kept out of the track feed.

@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
 	_ "image/png"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -22,24 +24,64 @@ import (
 	"flactastic/server/taglib"
 )
 
-// maxArtPixels bounds the pictures a tag edit may embed.
-const maxArtPixels = 6000
-
-// Pictures already in files (uploads, scans) may be larger. A thumbnail
-// decodes the whole picture, since Go's decoders can't decode at reduced
-// scale, so it is bounded by side and by the memory the decode is estimated
-// to need (decodeCost): 768 MiB, which admits a baseline 4:2:0 JPEG at the
-// full 12000 px, as well as an 8-bit PNG; a progressive JPEG or a 16-bit PNG
-// up to about 10000 px square; and every picture maxArtPixels admits except
-// a progressive CMYK JPEG. Thumbnails are made one at a time
-// (thumbMu), so this is the most a thumbnail can take beyond the server's
-// usual footprint.
+// A thumbnail decodes the whole picture, since Go's decoders can't decode at
+// reduced scale, so it is bounded by side and by the memory the decode is
+// estimated to need (decodeCost): 768 MiB, which admits a baseline JPEG at
+// the full 12000 px (4:4:4 included), as well as an 8-bit PNG, and a
+// progressive JPEG or a 16-bit PNG up to about 10000 px square. Thumbnails
+// are made one at a time (thumbMu), so this is the most a thumbnail can take
+// beyond the server's usual footprint. A tag edit embeds only pictures
+// within both bounds (CheckArtwork); pictures already in files (uploads,
+// scans) may exceed them, and then have no thumbnails.
 const (
 	thumbMaxPixels = 12000
 	thumbMaxBytes  = 768 << 20
 )
 
 var errNoArt = errors.New("no artwork")
+
+// CheckArtwork accepts a picture for a tag edit: a JPEG or PNG that
+// Thumbnail can shrink, so its 300 and 1000 px thumbnails always exist. Only
+// the header is read. An unreadable picture is ErrUnsupported and one too big
+// to thumbnail is ErrTooLarge, each saying why.
+func CheckArtwork(pic []byte) error {
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(pic))
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: artwork (%d bytes) isn't a readable image: %v", ErrUnsupported, len(pic), err)
+	case format != "jpeg" && format != "png":
+		return fmt.Errorf("%w: artwork is %s, not JPEG or PNG", ErrUnsupported, format)
+	case cfg.Width <= 0 || cfg.Height <= 0:
+		return fmt.Errorf("%w: artwork is %d×%d px", ErrUnsupported, cfg.Width, cfg.Height)
+	case cfg.Width > thumbMaxPixels || cfg.Height > thumbMaxPixels:
+		return fmt.Errorf("%w: artwork is %d×%d px; the limit is %d px a side", ErrTooLarge, cfg.Width, cfg.Height, thumbMaxPixels)
+	}
+	if cost := decodeCost(pic, format, cfg); cost > thumbMaxBytes {
+		return fmt.Errorf("%w: artwork (%s, %d×%d px) would take %d MiB to decode; the limit is %d MiB",
+			ErrTooLarge, format, cfg.Width, cfg.Height, cost>>20, thumbMaxBytes>>20)
+	}
+	return nil
+}
+
+// warmThumbs makes the 1000 and 300 px thumbnails of artIDs in the
+// background, so a client asking for a new cover's thumbnail right after an
+// edit doesn't wait on the decode of the original.
+func (l *Library) warmThumbs(artIDs []string) {
+	if len(artIDs) == 0 {
+		return
+	}
+	l.done.Add(1)
+	go func() {
+		defer l.done.Done()
+		for _, id := range artIDs {
+			for _, size := range []int{1000, 300} {
+				if _, err := l.Thumbnail(id, size); err != nil {
+					slog.Info("thumbnail not made", "user", l.User.Name, "artwork", id, "size", size, "err", err)
+				}
+			}
+		}
+	}()
+}
 
 var thumbMu sync.Mutex
 

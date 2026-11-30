@@ -164,7 +164,7 @@ which part was wrong.
 | HTTP | `code` | Meaning |
 |------|--------|---------|
 | 400 | `badRequest` | Malformed JSON, missing field, value out of range |
-| 400 | `unsupportedFormat` | File type not in the audio set |
+| 400 | `unsupportedFormat` | File type not in the audio set; or artwork that isn't a readable JPEG or PNG (§10) |
 | 401 | `unauthorized` | Missing, unknown or revoked token |
 | 401 | `invalidCredentials` | Sign-in failed |
 | 403 | `forbidden` | Admin-only endpoint |
@@ -174,7 +174,7 @@ which part was wrong.
 | 409 | `offsetMismatch` | Upload offset is not where the server is |
 | 409 | `planStale` | The library changed since the plan was shown |
 | 409 | `indexStale` | A track's file now holds another track; the server is rescanning (§10) |
-| 413 | `sizeExceeded` | Body or declared file over its limit |
+| 413 | `sizeExceeded` | Body, declared file or artwork over its limit (§10, §17) |
 | 422 | `hashMismatch` | Uploaded bytes do not match `contentHash` |
 | 422 | `tagWriteFailed` | TagLib couldn't read or save the file's tags (§10) |
 | 429 | `rateLimited` | Too many attempts; see `Retry-After` |
@@ -512,14 +512,17 @@ once and cached; `original` is the embedded picture as stored (`image/jpeg`
 or `image/png`). Responses are immutable: `Cache-Control: private,
 max-age=31536000, immutable`, `ETag: "<artworkID>-<size>"`.
 
-A tag edit embeds pictures of at most 6000 px a side (§10), but a file
-uploaded or dropped into the library may carry a larger one. Thumbnails are
-made for pictures up to 12000 px a side whose decode the server estimates at
-768 MiB or less: any baseline JPEG or 8-bit PNG, and a progressive JPEG or
-16-bit PNG up to about 10000 px square. Thumbnails are made one at a time.
-For a larger picture, `300` and `1000` answer `404 notFound` and only
-`original` is served, so a client that gets a 404 for a thumbnail of an
-artwork ID can fall back to `original`.
+Thumbnails are made for pictures up to 12000 px a side whose decode the
+server estimates at 768 MiB or less: any baseline JPEG (4:4:4 included) or
+8-bit PNG, and a progressive JPEG or 16-bit PNG up to about 10000 px square.
+Thumbnails are made one at a time.
+
+**`300` and `1000` exist for every picture a tag edit accepted** (§10): an
+edit refuses any picture that couldn't be thumbnailed, and makes both
+thumbnails in the background as soon as it succeeds. They can answer
+`404 notFound` only for a picture that came inside an uploaded or scanned
+file and is too large to thumbnail; then only `original` is served, so a
+client that gets a 404 for a thumbnail can fall back to `original`.
 
 ### 9.4 Uploads
 
@@ -611,9 +614,28 @@ Edit = {
   "genre": String, "secondaryGenres": [String],
   "isCompilation": Bool, "isMixCompilation": Bool,
   "label": String, "lyrics": String, "cueSheet": String,
-  "artwork": base64 JPEG or PNG (≤ 10 MiB, ≤ 6000 px a side) | null to remove
+  "artwork": base64 JPEG or PNG (≤ 32 MiB, ≤ 12000 px a side, decodable for thumbnails) | null to remove
 }
 ```
+
+`artwork` is checked before anything is written. It is refused with
+`413 sizeExceeded` when it is over 32 MiB, over 12000 px on either side, or
+estimated to need more than 768 MiB to decode (§9.3: a progressive JPEG or
+16-bit PNG over about 10000 px square); and with `400 unsupportedFormat`
+when it isn't a readable JPEG or PNG. The body as a whole is limited to
+base64 of 32 MiB plus 4 MiB (§17).
+
+**The picture is embedded byte for byte**: never re-encoded, converted or
+stripped of metadata. The track's `artworkID` is the first 16 bytes of the
+SHA-256 of those bytes, in lowercase hex, so a client can compute it from
+what it sent. The track in the response carries it, and
+`GET /v2/art/{artworkID}?size=original` returns exactly the bytes sent.
+
+A FLAC file holds a picture of at most 16 MiB: its metadata blocks have a
+24-bit length. Precisely, 16 777 215 − 32 − the length of the MIME type
+bytes: 16 777 173 for a JPEG, 16 777 174 for a PNG. A larger picture fails
+that track with `413 sizeExceeded` and leaves its file untouched; other
+formats take the full 32 MiB.
 
 The server writes tags exactly as the Mac's `MetadataWriter` does:
 `artist` and `albumArtist` are credit strings (`"A ; B"` for a list); a list
@@ -644,6 +666,7 @@ others:
 | HTTP | `code` | Meaning |
 |------|--------|---------|
 | 403 | `readOnly` | The filesystem refused the copy or the replace (`EACCES`, `EPERM`, `EROFS`) |
+| 413 | `sizeExceeded` | The artwork is too large for this track's format (a FLAC over 16 MiB) |
 | 422 | `tagWriteFailed` | TagLib couldn't open the file or save its tags |
 | 507 | `insufficientStorage` | No room for the copy (`ENOSPC`, `EDQUOT`); the batch's remaining tracks are not tried |
 | 500 | `internalFailure` | Anything else |
@@ -851,7 +874,9 @@ Playlist = { "id": UUID, "name": String, "entries": [{ "id": UUID, "trackID": UU
 | `DELETE /v2/playlists/{id}` | → `204` |
 
 `name` ≤ 255 characters, `description` ≤ 200, ≤ 10 000 entries,
-`customArtwork` ≤ 5 MiB; the whole body ≤ 8 MiB. The server stores entries
+`customArtwork` ≤ 32 MiB (over it, `413 sizeExceeded`); the whole body ≤
+base64 of 32 MiB plus 4 MiB. The server stores `customArtwork` byte for
+byte and doesn't check its format. The server stores entries
 as given and never treats `relativePath` as a filesystem path.
 
 ### Preferences
@@ -993,12 +1018,12 @@ backups) is done with the `flactastic-server` CLI on the server.
 | Limit | Value |
 |-------|-------|
 | Request headers | 16 KiB, within 10 s |
-| JSON body | 1 MiB; 8 MiB for playlists, manifest requests, preferences and history; 16 MiB for tag edits (base64 artwork) |
+| JSON body | 1 MiB; 8 MiB for manifest requests, preferences and history; base64 of 32 MiB plus 4 MiB (46.7 MiB) for tag edits and playlists |
 | Single file | 2 GiB |
 | Free space kept on upload | 500 MB |
-| Embedded artwork accepted in an edit | 10 MiB, ≤ 6000 px per side |
+| Embedded artwork accepted in an edit | 32 MiB (16 MiB in a FLAC file), ≤ 12000 px per side, ≤ 768 MiB estimated decode |
 | Artwork thumbnailed (§9.3) | ≤ 12000 px per side, ≤ 768 MiB estimated decode |
-| Playlist | 10 000 entries, artwork 5 MiB |
+| Playlist | 10 000 entries, artwork 32 MiB |
 | `clients` preference value | 64 KiB each |
 | History batch | 1000 events and 1000 contexts |
 | History page | 5000, default 1000 |

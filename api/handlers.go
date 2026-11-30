@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -210,9 +211,24 @@ func (srv *Server) search(w http.ResponseWriter, r *http.Request, s session) err
 
 // Tag edits (protocol §10)
 
+// base64Len is the length of n bytes in base64, as JSON carries them.
+func base64Len(n int64) int64 { return (n + 2) / 3 * 4 }
+
 const (
-	maxArtwork = 10 << 20
-	editLimit  = 16 << 20 // room for base64 artwork
+	// maxArtwork bounds a cover in a tag edit: a quality-100 JPEG up to
+	// 12000 px a side, which is also bounded by library.CheckArtwork.
+	maxArtwork = 32 << 20
+	// maxPlaylistArtwork bounds a playlist's customArtwork the same way.
+	maxPlaylistArtwork = 32 << 20
+)
+
+var (
+	// editLimit fits maxArtwork in base64, with 4 MiB for the rest of the
+	// edit (lyrics, cue sheet) and the batch form's up to 1000 ids.
+	editLimit = base64Len(maxArtwork) + 4<<20
+	// playlistLimit fits maxPlaylistArtwork in base64, with 4 MiB for up to
+	// 10000 entries.
+	playlistLimit = base64Len(maxPlaylistArtwork) + 4<<20
 )
 
 func (srv *Server) edit(w http.ResponseWriter, r *http.Request, s session) error {
@@ -236,12 +252,17 @@ func (srv *Server) edit(w http.ResponseWriter, r *http.Request, s session) error
 			return err
 		}
 		if len(in.IDs) == 0 || len(in.IDs) > 1000 {
-			return errBadRequest
+			return fmt.Errorf("%w: %d ids; 1 to 1000 are allowed", errBadRequest, len(in.IDs))
 		}
 		ids, e = in.IDs, in.Edit
 	}
-	if e.Artwork.V != nil && (len(*e.Artwork.V) > maxArtwork || !library.ValidImage(*e.Artwork.V)) {
-		return errBadRequest
+	if e.Artwork.V != nil {
+		if n := len(*e.Artwork.V); n > maxArtwork {
+			return fmt.Errorf("%w: artwork is %d bytes; the limit is %d", errTooLarge, n, maxArtwork)
+		}
+		if err := library.CheckArtwork(*e.Artwork.V); err != nil {
+			return err
+		}
 	}
 	var prefs library.Prefs
 	s.lib.Doc("prefs", &prefs)
@@ -455,12 +476,20 @@ func (srv *Server) putPlaylist(w http.ResponseWriter, r *http.Request, s session
 		return err
 	}
 	var p meta.Playlist
-	if err := decode(w, r, largeLimit, &p); err != nil {
+	if err := decode(w, r, playlistLimit, &p); err != nil {
 		return err
 	}
-	if p.ID != id || utf8.RuneCountInString(p.Name) > 255 || len(p.Entries) > 10000 || len(p.CustomArtwork) > 5<<20 ||
-		(p.Description != nil && utf8.RuneCountInString(*p.Description) > 200) {
-		return errBadRequest
+	switch {
+	case len(p.CustomArtwork) > maxPlaylistArtwork:
+		return fmt.Errorf("%w: customArtwork is %d bytes; the limit is %d", errTooLarge, len(p.CustomArtwork), maxPlaylistArtwork)
+	case p.ID != id:
+		return fmt.Errorf("%w: body id %s isn't the path's %s", errBadRequest, p.ID, id)
+	case utf8.RuneCountInString(p.Name) > 255:
+		return fmt.Errorf("%w: name over 255 characters", errBadRequest)
+	case len(p.Entries) > 10000:
+		return fmt.Errorf("%w: %d entries; the limit is 10000", errBadRequest, len(p.Entries))
+	case p.Description != nil && utf8.RuneCountInString(*p.Description) > 200:
+		return fmt.Errorf("%w: description over 200 characters", errBadRequest)
 	}
 	if err := s.lib.PutPlaylist(p); err != nil {
 		return err

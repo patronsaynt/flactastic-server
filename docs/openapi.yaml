@@ -195,7 +195,7 @@ paths:
       summary: Apply one tag edit to several tracks (an album edit)
       requestBody:
         required: true
-        description: '≤ 16 MiB.'
+        description: 'At most base64 of 32 MiB plus 4 MiB (48 933 548 bytes); over it, `413 sizeExceeded`.'
         content:
           application/json:
             schema:
@@ -226,7 +226,7 @@ paths:
                       required: [id, code]
                       properties:
                         id: { $ref: '#/components/schemas/UUID' }
-                        code: { type: string, enum: [readOnly, tagWriteFailed, insufficientStorage, internalFailure] }
+                        code: { type: string, enum: [readOnly, sizeExceeded, tagWriteFailed, insufficientStorage, internalFailure] }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/EditFailed' }
@@ -262,7 +262,7 @@ paths:
       summary: Edit one track's tags
       requestBody:
         required: true
-        description: '≤ 16 MiB.'
+        description: 'At most base64 of 32 MiB plus 4 MiB (48 933 548 bytes); over it, `413 sizeExceeded`.'
         content:
           application/json:
             schema: { $ref: '#/components/schemas/Edit' }
@@ -386,8 +386,9 @@ paths:
           in: query
           description: >-
             Long-edge pixel limit (never upscaled), or the picture as stored. Thumbnails
-            are made for pictures up to 12000 px a side and an estimated 768 MiB decode;
-            for a larger one only `original` is served (§9.3).
+            exist for every picture a tag edit accepted. A picture that came inside an
+            uploaded or scanned file and is over 12000 px a side or an estimated 768 MiB
+            decode has none: only `original` is served (§9.3).
           schema: { type: string, enum: ['300', '1000', original], default: original }
       responses:
         '200':
@@ -764,7 +765,7 @@ paths:
       summary: Create or replace a playlist (its id must match the path)
       requestBody:
         required: true
-        description: ≤ 8 MiB.
+        description: 'At most base64 of 32 MiB plus 4 MiB; over it, `413 sizeExceeded`.'
         content:
           application/json:
             schema: { $ref: '#/components/schemas/Playlist' }
@@ -1105,7 +1106,7 @@ components:
       description: '`insufficientStorage` (quota, or less than 500 MB would stay free).'
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
     EditFailed:
-      description: 'A tag edit that wrote nothing (§10): `readOnly` (403), `indexStale` (409), `tagWriteFailed` (422).'
+      description: 'A tag edit that wrote nothing (§10): `readOnly` (403), `indexStale` (409), `sizeExceeded` (413), `tagWriteFailed` (422).'
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
     InternalFailure:
       description: '`internalFailure`.'
@@ -1307,7 +1308,12 @@ components:
         artwork:
           type: [string, 'null']
           contentEncoding: base64
-          description: JPEG or PNG, ≤ 10 MiB and ≤ 10 000 px per side; `null` removes it.
+          description: >-
+            JPEG or PNG, embedded byte for byte; `null` removes it. ≤ 32 MiB, ≤ 12000 px per side
+            and ≤ 768 MiB estimated decode, else `413 sizeExceeded`; not a readable JPEG or PNG,
+            `400 unsupportedFormat`. A FLAC file holds at most 16 777 173 bytes of JPEG (16 777 174
+            of PNG); over that the track fails with `sizeExceeded`. The track's `artworkID` is
+            hex(SHA-256(bytes)[:16]) (§10).
 
     UploadRequest:
       type: object
@@ -1434,7 +1440,7 @@ components:
               trackID: { $ref: '#/components/schemas/UUID' }
               relativePath: { type: string, description: 'Stored as given; never a filesystem path.' }
         dateCreated: { $ref: '#/components/schemas/Date' }
-        customArtwork: { type: string, contentEncoding: base64, description: '≤ 5 MiB.' }
+        customArtwork: { type: string, contentEncoding: base64, description: '≤ 32 MiB, stored byte for byte; over it, `413 sizeExceeded`.' }
         description: { type: string, maxLength: 200 }
 
     UserItem:

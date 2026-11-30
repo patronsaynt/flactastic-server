@@ -122,8 +122,8 @@ func (l *Library) Start() {
 func (l *Library) Close() {
 	if l.stop != nil {
 		l.stop()
-		l.done.Wait()
 	}
+	l.done.Wait()
 	l.db.Close()
 }
 

@@ -145,16 +145,26 @@ func (f *File) Apply(e Edit, cur Tags, flac bool, separator string) {
 	if e.Artwork.Set {
 		C.taglib_helper_remove_pictures(file)
 		if data := deref(e.Artwork.V); len(data) > 0 {
-			mime := "image/jpeg"
-			if bytes.HasPrefix(data, []byte{0x89, 'P', 'N', 'G'}) {
-				mime = "image/png"
-			}
-			m := C.CString(mime)
+			m := C.CString(pictureMIME(data))
 			C.taglib_helper_set_picture(file, (*C.char)(unsafe.Pointer(&data[0])), C.uint(len(data)), m)
 			C.free(unsafe.Pointer(m))
 		}
 	}
 }
+
+// pictureMIME is the type a picture is embedded with.
+func pictureMIME(pic []byte) string {
+	if bytes.HasPrefix(pic, []byte{0x89, 'P', 'N', 'G'}) {
+		return "image/png"
+	}
+	return "image/jpeg"
+}
+
+// MaxFLACPicture is the largest picture of pic's type a FLAC file can embed.
+// A metadata block's length is 24 bits, and a PICTURE block holds 32 bytes of
+// fields, the MIME type and an empty description beside the picture. On save
+// TagLib silently drops a larger block, losing the cover.
+func MaxFLACPicture(pic []byte) int { return 1<<24 - 1 - 32 - len(pictureMIME(pic)) }
 
 func (f *File) writeCredit(singular, plural string, value *string, preferred string) {
 	desired := meta.ValuesOfStored(deref(value))
