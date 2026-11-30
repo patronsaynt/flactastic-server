@@ -306,3 +306,25 @@ func TestEditBatchPartial(t *testing.T) {
 		t.Fatalf("nothing written: %v", err)
 	}
 }
+
+// A folder with the SMB read-only attribute takes edits, and only a folder
+// the server can't fix is reported by a scan.
+func TestEditFlaggedFolderSMB(t *testing.T) {
+	for _, smb := range []bool{false, true} {
+		l, r := testLibrary(t, "ar/al/t.flac")
+		lock(t, r.Path, "ar/al")
+		r.smb, r.network = smb, smb
+		l.scan(-1)
+		if want := map[bool]int{false: 1, true: 0}[smb]; l.unwritable != want {
+			t.Errorf("smb=%v: the scan found %d unwritable folders, want %d", smb, l.unwritable, want)
+		}
+		_, _, err := l.Edit([]meta.UUID{idAt(l, "ar/al/t.flac")}, genre("Rock"), "; ")
+		if smb && err != nil {
+			t.Errorf("smb=true: %v", err)
+		}
+		if !smb && !errors.Is(err, ErrReadOnly) {
+			t.Errorf("smb=false: got %v, want ErrReadOnly", err)
+		}
+		checkInSync(t, l, r)
+	}
+}

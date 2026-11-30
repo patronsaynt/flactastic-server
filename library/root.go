@@ -3,6 +3,7 @@ package library
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path"
 	"runtime"
@@ -22,7 +23,11 @@ type Root struct {
 	fd      int
 	Path    string
 	network bool // SMB, NFS and the like: see Replace
+	smb     bool // see unlock
 }
+
+// smbFS are the statfs types of the kernel's SMB clients (cifs, smb2, smb).
+var smbFS = map[int64]bool{0xFF534D42: true, 0xFE534D42: true, 0x517B: true}
 
 func openRoot(dir string) (*Root, error) {
 	fd, err := unix.Open(dir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
@@ -31,7 +36,10 @@ func openRoot(dir string) (*Root, error) {
 	}
 	r := &Root{fd: fd, Path: dir}
 	var st unix.Statfs_t
-	r.network = unix.Fstatfs(fd, &st) == nil && networkFS[int64(st.Type)]
+	if unix.Fstatfs(fd, &st) == nil {
+		r.network = networkFS[int64(st.Type)]
+		r.smb = smbFS[int64(st.Type)]
+	}
 	runtime.SetFinalizer(r, func(r *Root) { unix.Close(r.fd) })
 	return r, nil
 }
@@ -101,6 +109,7 @@ func (r *Root) dir(rel string, create bool) (int, string, error) {
 			if err != nil {
 				return -1, "", err
 			}
+			r.unlock(pfd, ".", path.Dir(cur))
 			err = unix.Mkdirat(pfd, name, 0o755)
 			unix.Close(pfd)
 			if err != nil && err != unix.EEXIST {
@@ -125,6 +134,9 @@ func (r *Root) Rename(from, to string, noReplace bool) error {
 		return err
 	}
 	defer unix.Close(fd2)
+	r.unlock(fd1, ".", path.Dir(from))
+	r.unlock(fd1, b1, from)
+	r.unlock(fd2, ".", path.Dir(to))
 	if !noReplace {
 		return unix.Renameat(fd1, b1, fd2, b2)
 	}
@@ -177,6 +189,8 @@ func (r *Root) Remove(rel string, isDir bool) error {
 		return err
 	}
 	defer unix.Close(fd)
+	r.unlock(fd, ".", path.Dir(rel))
+	r.unlock(fd, base, rel)
 	flags := 0
 	if isDir {
 		flags = unix.AT_REMOVEDIR
@@ -208,9 +222,42 @@ func (r *Root) Create(rel string) (*os.File, error) {
 		return nil, err
 	}
 	defer unix.Close(fd)
+	r.unlock(fd, ".", path.Dir(rel))
 	nfd, err := r.openat(fd, base, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL, 0o644)
 	if err != nil {
 		return nil, &os.PathError{Op: "create", Path: rel, Err: err}
 	}
 	return os.NewFile(uintptr(nfd), rel), nil
+}
+
+// unlock clears the SMB read-only attribute from name in dirfd ("." for
+// dirfd itself). Windows and macOS set it (Properties' Read-only, Finder's
+// Locked) and copies often carry it. Linux's SMB client shows it as missing
+// write bits, so it refuses to create, rename or delete anything in a
+// flagged folder before the NAS is even asked; and the NAS refuses to delete
+// a flagged file, as a replace does with the original. A chmod that adds a
+// write bit is how that client clears the attribute. Only an SMB mount's flag on an entry
+// the server's user owns is cleared: elsewhere missing write bits are a
+// permission someone chose, and are left alone.
+func (r *Root) unlock(dirfd int, name, rel string) {
+	if !r.smb {
+		return
+	}
+	var st unix.Stat_t
+	if unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW) != nil || st.Mode&0o200 != 0 || int(st.Uid) != os.Geteuid() {
+		return
+	}
+	if t := st.Mode & unix.S_IFMT; t != unix.S_IFREG && t != unix.S_IFDIR {
+		return
+	}
+	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err == nil {
+		err = unix.Fchmod(fd, uint32(st.Mode&0o7777|0o200))
+		unix.Close(fd)
+	}
+	if err != nil {
+		slog.Warn("couldn't clear the read-only attribute", "library", r.Path, "path", rel, "err", err)
+		return
+	}
+	slog.Info("cleared the read-only attribute", "library", r.Path, "path", rel)
 }

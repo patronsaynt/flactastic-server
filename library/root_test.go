@@ -167,3 +167,70 @@ func TestReplace(t *testing.T) {
 		}
 	}
 }
+
+// lock gives each of dirs, beneath root, the mode Linux's SMB client shows
+// for a folder with the read-only attribute, and undoes it after the test.
+func lock(t *testing.T, root string, dirs ...string) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores permission bits")
+	}
+	for _, d := range dirs {
+		p := filepath.Join(root, d)
+		os.Chmod(p, 0o555)
+		t.Cleanup(func() { os.Chmod(p, 0o755) })
+	}
+}
+
+func TestUnlockSMB(t *testing.T) {
+	for _, smb := range []bool{false, true} {
+		dir := t.TempDir()
+		os.MkdirAll(filepath.Join(dir, "ar/al"), 0o755)
+		os.WriteFile(filepath.Join(dir, "ar/al/t.flac"), []byte("old"), 0o444)
+		lock(t, dir, "ar/al", "ar")
+		r, err := openRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.smb, r.network = smb, smb
+		mode := func(rel string) os.FileMode { st, _ := os.Stat(filepath.Join(dir, rel)); return st.Mode().Perm() }
+
+		if got := r.writable(filepath.Join(dir, "ar/al")); got != smb {
+			t.Errorf("smb=%v: writable says %v", smb, got)
+		}
+		f, err := r.Create("ar/al/.new")
+		if !smb {
+			// Off SMB the missing bits are a real permission: left alone.
+			if !errors.Is(err, unix.EACCES) || mode("ar/al") != 0o555 {
+				t.Errorf("smb=false: create gave %v and the folder is %v", err, mode("ar/al"))
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("create in a flagged folder: %v", err)
+		}
+		f.WriteString("new")
+		f.Close()
+		if mode("ar/al") != 0o755 {
+			t.Errorf("the folder is still %v", mode("ar/al"))
+		}
+		if err := r.Replace("ar/al/.new", "ar/al/t.flac"); err != nil {
+			t.Errorf("replace a flagged file: %v", err)
+		}
+		if left, _ := os.ReadDir(filepath.Join(dir, "ar/al")); len(left) != 1 {
+			t.Errorf("left behind %v", left)
+		}
+		// A new folder beneath a flagged one.
+		if f, err := r.Create("ar/al2/t.flac"); err != nil {
+			t.Errorf("create beneath a flagged folder: %v", err)
+		} else {
+			f.Close()
+		}
+		// No permission to enter is a real denial, flag or not.
+		os.Mkdir(filepath.Join(dir, "shut"), 0o000)
+		t.Cleanup(func() { os.Chmod(filepath.Join(dir, "shut"), 0o755) })
+		if r.writable(filepath.Join(dir, "shut")) {
+			t.Error("writable says yes to a folder it can't enter")
+		}
+	}
+}

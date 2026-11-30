@@ -115,6 +115,10 @@ type ScanReport struct {
 	Removed  int      `json:"removed"`
 	Failed   int      `json:"failed"`
 	Problems []string `json:"problems"` // the first 200 of Failed
+	// Unwritable counts the folders the server can't write to and can't fix
+	// (see writable); edits, uploads and the organizer fail there.
+	Unwritable        int      `json:"unwritable"`
+	UnwritableFolders []string `json:"unwritableFolders"` // the first 50
 }
 
 func (r *ScanReport) problem(rel string, err error) {
@@ -165,6 +169,11 @@ func (l *Library) scan(watch int) {
 		if d.IsDir() {
 			if rel != "." {
 				dirs = append(dirs, rel)
+			}
+			if !r.writable(p) {
+				if rep.Unwritable++; len(rep.UnwritableFolders) < 50 {
+					rep.UnwritableFolders = append(rep.UnwritableFolders, rel)
+				}
 			}
 			if watch >= 0 {
 				unix.InotifyAddWatch(watch, p, unix.IN_CLOSE_WRITE|unix.IN_CREATE|unix.IN_DELETE|unix.IN_MOVED_FROM|unix.IN_MOVED_TO|unix.IN_ATTRIB)
@@ -234,6 +243,16 @@ func (l *Library) scan(watch int) {
 			delete(l.missing, rel)
 		}
 	}
+	if rep.Unwritable != l.unwritable {
+		if rep.Unwritable > 0 {
+			slog.Warn("the server can't write to some folders; tag edits, uploads and the organizer will fail there",
+				"user", l.User.Name, "folders", rep.Unwritable, "first", rep.UnwritableFolders[0],
+				"fix", "give the server's user write access: the folders' permissions, or the mount's uid=, gid= and dir_mode= options")
+		} else if l.unwritable > 0 {
+			slog.Info("the server can write to every folder again", "user", l.User.Name)
+		}
+		l.unwritable = rep.Unwritable
+	}
 	if wanted {
 		l.db.QueryRow("SELECT COUNT(*) FROM tracks WHERE path IS NOT NULL").Scan(&rep.Tracks)
 		l.saveReport(rep)
@@ -263,6 +282,17 @@ func (l *Library) scan(watch int) {
 	// A walk of a large library leaves tens of MB of garbage behind; hand it
 	// back now rather than idle at the high-water mark.
 	debug.FreeOSMemory()
+}
+
+// writable reports whether the server can create, rename and delete in the
+// folder p, or could once it clears the SMB read-only attribute (see unlock).
+func (r *Root) writable(p string) bool {
+	if unix.Faccessat(unix.AT_FDCWD, p, unix.W_OK|unix.X_OK, unix.AT_EACCESS) == nil {
+		return true
+	}
+	var st unix.Stat_t
+	return r.smb && unix.Lstat(p, &st) == nil && st.Mode&0o200 == 0 && int(st.Uid) == os.Geteuid() &&
+		unix.Faccessat(unix.AT_FDCWD, p, unix.X_OK, unix.AT_EACCESS) == nil
 }
 
 func underAny(rel string, dirs []string) bool {

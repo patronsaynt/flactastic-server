@@ -26,6 +26,8 @@ Re-running the installer upgrades in place. `--uninstall` removes the server and
 
 The music folder needs to be readable and writable by the `flactastic` user. If it's a network share, mount it at boot (an `fstab` line with `_netdev`, or a systemd mount unit). While a share is missing the library shows as offline and nothing is lost.
 
+For an SMB share, mount it with `uid=` and `gid=` set to the `flactastic` user and group and `dir_mode=0750` or wider. Folders and files with the Windows Read-only attribute (or macOS Finder's Locked) show up on Linux with no write permission. The server clears that attribute itself on anything it needs to change. A scan warns in the journal, and `flactastic-server scan` lists the folders it still can't write to.
+
 Add more people with the CLI:
 
 ```bash

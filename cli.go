@@ -461,6 +461,17 @@ func scan(o opts, s *store.Store, name string) error {
 		if rep.Failed > len(rep.Problems) {
 			fmt.Fprintf(os.Stderr, "  ...and %d more; see journalctl -u flactastic-server\n", rep.Failed-len(rep.Problems))
 		}
+		if rep.Unwritable > 0 {
+			fmt.Fprintf(os.Stderr, "%s: the server can't write to %d folders; tag edits, uploads and the organizer will fail there.\n"+
+				"  Give the flactastic user write access: the folders' permissions, or the mount's uid=, gid= and dir_mode= options.\n",
+				u.Name, rep.Unwritable)
+			for _, f := range rep.UnwritableFolders {
+				fmt.Fprintln(os.Stderr, "  can't write "+f)
+			}
+			if rep.Unwritable > len(rep.UnwritableFolders) {
+				fmt.Fprintf(os.Stderr, "  ...and %d more\n", rep.Unwritable-len(rep.UnwritableFolders))
+			}
+		}
 	}
 	if name != "" {
 		return fmt.Errorf("no user %q", name)

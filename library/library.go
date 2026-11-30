@@ -51,6 +51,8 @@ type Library struct {
 
 	missing map[string]bool // indexed paths the last scan couldn't find
 
+	unwritable int // folders the last scan found the server can't write to
+
 	albumsMu  sync.Mutex
 	albums    []Album // Albums' last result, as of tracks change albumsSeq
 	albumsSeq int64
